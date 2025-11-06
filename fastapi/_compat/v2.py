@@ -194,6 +194,123 @@ def get_schema_from_model_field(
     return json_schema
 
 
+def _deduplicate_identical_io_schemas(
+    *,
+    definitions: Dict[str, Dict[str, Any]],
+    field_mapping: Dict[
+        Tuple[ModelField, Literal["validation", "serialization"]], JsonSchemaValue
+    ],
+) -> Tuple[
+    Dict[str, Dict[str, Any]],
+    Dict[Tuple[ModelField, Literal["validation", "serialization"]], JsonSchemaValue],
+]:
+    """Remove duplicate Input/Output schemas when they are identical."""
+    schema_pairs = {}
+    for key in list(definitions.keys()):
+        if key.endswith("-Input"):
+            base_name = key[:-6]
+            output_key = f"{base_name}-Output"
+            if output_key in definitions:
+                schema_pairs[base_name] = (key, output_key)
+    
+    schemas_to_merge = {}
+    for base_name, (input_key, output_key) in schema_pairs.items():
+        input_schema = definitions[input_key]
+        output_schema = definitions[output_key]
+        
+        if _schemas_are_equal(input_schema, output_schema):
+            schemas_to_merge[base_name] = (input_key, output_key)
+    
+    if not schemas_to_merge:
+        return definitions, field_mapping
+    
+    new_definitions = {}
+    ref_replacements = {}
+    
+    for key, value in definitions.items():
+        merged = False
+        for base_name, (input_key, output_key) in schemas_to_merge.items():
+            if key == input_key:
+                new_definitions[base_name] = value
+                ref_replacements[input_key] = base_name
+                ref_replacements[output_key] = base_name
+                merged = True
+                break
+            elif key == output_key:
+                merged = True
+                break
+        
+        if not merged:
+            new_definitions[key] = value
+    
+    new_definitions = _replace_schema_refs_in_definitions(
+        definitions=new_definitions, ref_replacements=ref_replacements
+    )
+    
+    new_field_mapping = {}
+    for field_key, schema in field_mapping.items():
+        new_schema = _replace_schema_refs(schema=schema, ref_replacements=ref_replacements)
+        new_field_mapping[field_key] = new_schema
+    
+    return new_definitions, new_field_mapping
+
+
+def _schemas_are_equal(schema1: Dict[str, Any], schema2: Dict[str, Any]) -> bool:
+    """Check if two schemas are equal, ignoring 'title' field."""
+    def normalize_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = deepcopy(schema)
+        if "title" in normalized:
+            del normalized["title"]
+        return normalized
+    
+    return normalize_schema(schema1) == normalize_schema(schema2)
+
+
+def _replace_schema_refs_in_definitions(
+    *,
+    definitions: Dict[str, Dict[str, Any]],
+    ref_replacements: Dict[str, str],
+) -> Dict[str, Dict[str, Any]]:
+    """Replace all $ref references in definitions."""
+    new_definitions = {}
+    for key, value in definitions.items():
+        new_definitions[key] = _replace_schema_refs(
+            schema=value, ref_replacements=ref_replacements
+        )
+    return new_definitions
+
+
+def _replace_schema_refs(
+    *,
+    schema: Dict[str, Any],
+    ref_replacements: Dict[str, str],
+) -> Dict[str, Any]:
+    """Replace $ref references according to ref_replacements map."""
+    new_schema = deepcopy(schema)
+    for key, value in new_schema.items():
+        if key == "$ref":
+            ref_name = schema["$ref"].split("/")[-1]
+            if ref_name in ref_replacements:
+                new_name = ref_replacements[ref_name]
+                new_schema["$ref"] = REF_TEMPLATE.format(model=new_name)
+        elif isinstance(value, dict):
+            new_schema[key] = _replace_schema_refs(
+                schema=value, ref_replacements=ref_replacements
+            )
+        elif isinstance(value, list):
+            new_value = []
+            for item in value:
+                if isinstance(item, dict):
+                    new_item = _replace_schema_refs(
+                        schema=item, ref_replacements=ref_replacements
+                    )
+                    new_value.append(new_item)
+                else:
+                    new_value.append(item)
+            new_schema[key] = new_value
+    return new_schema
+
+
 def get_definitions(
     *,
     fields: Sequence[ModelField],
@@ -246,6 +363,12 @@ def get_definitions(
         if "description" in item_def:
             item_description = cast(str, item_def["description"]).split("\f")[0]
             item_def["description"] = item_description
+    
+    if separate_input_output_schemas:
+        definitions, field_mapping = _deduplicate_identical_io_schemas(
+            definitions=definitions, field_mapping=field_mapping
+        )
+    
     new_mapping, new_definitions = _remap_definitions_and_field_mappings(
         model_name_map=model_name_map,
         definitions=definitions,  # type: ignore[arg-type]
